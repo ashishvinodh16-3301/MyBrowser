@@ -8,8 +8,8 @@ android {
         applicationId = "com.example.mybrowser"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -18,5 +18,6 @@ android {
 }
 dependencies {
     implementation("androidx.activity:activity-ktx:1.9.2")
+    implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     implementation("org.mozilla.geckoview:geckoview:161.0.20261130185826")
 }
