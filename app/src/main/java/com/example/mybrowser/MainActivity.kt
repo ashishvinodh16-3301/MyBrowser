@@ -6,7 +6,6 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.OnBackPressedCallback
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
@@ -15,8 +14,6 @@ class MainActivity : ComponentActivity() {
     companion object { private var runtime: GeckoRuntime? = null }
 
     private val session = GeckoSession()
-    private var canGoBack = false
-    private lateinit var urlBar: EditText
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -24,31 +21,32 @@ class MainActivity : ComponentActivity() {
             ?: GeckoRuntime.create(applicationContext).also { runtime = it }
         session.open(engine)
 
-        val back = Button(this).apply { text = "<" }
-        val forward = Button(this).apply { text = ">" }
-        val reload = Button(this).apply { text = "R" }
-        urlBar = EditText(this).apply {
-            setSingleLine()
-            imeOptions = EditorInfo.IME_ACTION_GO
-            hint = "Search or type address"
-        }
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(back)
-            addView(forward)
-            addView(reload)
-            addView(urlBar, LinearLayout.LayoutParams(0, -2, 1f))
-        }
+        val back = Button(this)
+        back.text = "<"
+        val forward = Button(this)
+        forward.text = ">"
+        val reload = Button(this)
+        reload.text = "R"
+        val urlBar = EditText(this)
+        urlBar.setSingleLine()
+        urlBar.imeOptions = EditorInfo.IME_ACTION_GO
+        urlBar.hint = "Search or type address"
+
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.addView(back)
+        bar.addView(forward)
+        bar.addView(reload)
+        bar.addView(urlBar, LinearLayout.LayoutParams(0, -2, 1f))
 
         val web = GeckoView(this)
         web.setSession(session)
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            addView(bar)
-            addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
-        }
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.fitsSystemWindows = true
+        root.addView(bar)
+        root.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
 
         back.setOnClickListener { session.goBack() }
@@ -59,40 +57,22 @@ class MainActivity : ComponentActivity() {
                 session.loadUri(toAddress(urlBar.text.toString()))
                 urlBar.clearFocus()
                 true
-            } else false
-        }
-
-        session.navigationDelegate = object : GeckoSession.NavigationDelegate {
-            override fun onLocationChange(
-                session: GeckoSession,
-                url: String?,
-                perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
-                hasUserGesture: Boolean
-            ) {
-                if (!urlBar.hasFocus()) urlBar.setText(url ?: "")
-            }
-
-            override fun onCanGoBack(session: GeckoSession, value: Boolean) {
-                canGoBack = value
+            } else {
+                false
             }
         }
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (canGoBack) session.goBack() else finish()
-            }
-        })
 
         session.loadUri("https://www.wikipedia.org")
     }
 
     private fun toAddress(input: String): String {
         val text = input.trim()
-        return when {
-            text.startsWith("http://") || text.startsWith("https://") -> text
-            text.contains(" ") || !text.contains(".") ->
-                "https://duckduckgo.com/?q=" + java.net.URLEncoder.encode(text, "UTF-8")
-            else -> "https://$text"
+        return if (text.startsWith("http://") || text.startsWith("https://")) {
+            text
+        } else if (text.contains(" ") || !text.contains(".")) {
+            "https://duckduckgo.com/?q=" + java.net.URLEncoder.encode(text, "UTF-8")
+        } else {
+            "https://$text"
         }
     }
 
