@@ -1,10 +1,9 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 android {
     namespace = "com.example.mybrowser"
-    compileSdk = 34
+    compileSdk = 37
     defaultConfig {
         applicationId = "com.example.mybrowser"
         minSdk = 26
@@ -16,9 +15,8 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
     implementation("androidx.activity:activity-ktx:1.9.2")
-    implementation("org.mozilla.geckoview:geckoview:latest.release")
+    implementation("org.mozilla.geckoview:geckoview:161.0.20261130185826")
 }
