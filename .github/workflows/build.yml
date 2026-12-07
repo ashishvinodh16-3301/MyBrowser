@@ -19,7 +19,7 @@ jobs:
       - name: Show errors
         if: failure()
         run: |
-          grep -E "^e: |error:|Unresolved|Type mismatch" build.log | head -30
+          sed -n '/compileDebugKotlin/,/FAILURE/p' build.log | head -60
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug
