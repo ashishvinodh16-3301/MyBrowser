@@ -105,12 +105,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var tabButtons: List<TextView>
 
     // ---- Colours ----
-    private fun cBase(): Int = if (dark) Color.parseColor("#181825") else Color.WHITE
-    private fun cCard(): Int = if (dark) Color.parseColor("#1F1F30") else Color.WHITE
-    private fun cField(): Int = if (dark) Color.parseColor("#2A2A3C") else Color.parseColor("#EDEDF2")
-    private fun cSel(): Int = if (dark) Color.parseColor("#3A3560") else Color.parseColor("#E4E0FB")
-    private fun cText(): Int = if (dark) Color.WHITE else Color.parseColor("#1B1B1F")
-    private fun cHint(): Int = if (dark) Color.parseColor("#9A9AB0") else Color.parseColor("#6B6B78")
+    private fun isPriv(): Boolean = this::cur.isInitialized && cur.isPrivate
+    private fun cBase(): Int = if (isPriv()) Color.parseColor("#140C26") else if (dark) Color.parseColor("#181825") else Color.WHITE
+    private fun cCard(): Int = if (isPriv()) Color.parseColor("#1E1238") else if (dark) Color.parseColor("#1F1F30") else Color.WHITE
+    private fun cField(): Int = if (isPriv()) Color.parseColor("#2E1F52") else if (dark) Color.parseColor("#2A2A3C") else Color.parseColor("#EDEDF2")
+    private fun cSel(): Int = if (isPriv()) Color.parseColor("#44307A") else if (dark) Color.parseColor("#3A3560") else Color.parseColor("#E4E0FB")
+    private fun cText(): Int = if (dark || isPriv()) Color.WHITE else Color.parseColor("#1B1B1F")
+    private fun cHint(): Int = if (isPriv()) Color.parseColor("#A99BD0") else if (dark) Color.parseColor("#9A9AB0") else Color.parseColor("#6B6B78")
 
     // ---- Small helpers ----
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -197,12 +198,28 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pop(v: View) {
+        v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
         v.animate().scaleX(0.8f).scaleY(0.8f).setDuration(80).withEndAction {
             v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
         }.start()
     }
 
+    private var breathing = false
+
+    private fun breathe(up: Boolean) {
+        if (!homeVisible) {
+            breathing = false
+            return
+        }
+        val k = if (up) 1.05f else 1f
+        homeTitle.animate().scaleX(k).scaleY(k).setDuration(1800).withEndAction { breathe(!up) }.start()
+    }
+
     private fun playHomeIntro() {
+        if (!breathing) {
+            breathing = true
+            breathe(true)
+        }
         homeColumn.alpha = 0f
         homeColumn.scaleX = 0.92f
         homeColumn.scaleY = 0.92f
@@ -272,7 +289,10 @@ class MainActivity : ComponentActivity() {
 
     private fun updateHint() {
         val priv = this::cur.isInitialized && cur.isPrivate
-        homeHint.text = if (priv) "Private tab: history isn't saved" else "Searching with " + engineNames[engine]
+        val hr = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val hello = if (hr < 5) "Burning the midnight oil" else if (hr < 12) "Good morning" else if (hr < 17) "Good afternoon" else if (hr < 22) "Good evening" else "Late night browsing"
+        homeTitle.text = if (priv) "$appName Private" else appName
+        homeHint.text = if (priv) "Private tab: no history or cookies saved, screenshots blocked" else hello + "  ·  " + engineNames[engine]
         homeSearch.hint = "Search or type address"
         urlBar.hint = if (priv) "Private tab" else "Search or type address"
     }
@@ -280,6 +300,7 @@ class MainActivity : ComponentActivity() {
     private fun updateTabCount() {
         val n = tabs.size.toString()
         for (tb in tabButtons) {
+            if (tb.text.toString() != n) pop(tb)
             tb.text = n
         }
     }
@@ -330,6 +351,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshChrome() {
+        applyTheme()
+        if (cur.isPrivate) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
         urlBar.setText(cur.url)
         applyHomeState(false)
         updateTabCount()
@@ -705,6 +732,14 @@ class MainActivity : ComponentActivity() {
         val body = LinearLayout(this)
         body.orientation = LinearLayout.VERTICAL
         build(body)
+        if (animate) {
+            for (i in 0 until minOf(body.childCount, 14)) {
+                val c = body.getChildAt(i)
+                c.alpha = 0f
+                c.translationY = dp(18).toFloat()
+                c.animate().alpha(1f).translationY(0f).setStartDelay(80L + i * 35L).setDuration(280).start()
+            }
+        }
         val scroll = ScrollView(this)
         scroll.addView(body, FrameLayout.LayoutParams(-1, -2))
         card.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -1263,6 +1298,10 @@ class MainActivity : ComponentActivity() {
         searchLp.setMargins(dp(28), dp(28), dp(28), dp(10))
         homeColumn.addView(homeSearch, searchLp)
         homeColumn.addView(homeHint, LinearLayout.LayoutParams(-2, -2))
+        val privPill = pillButton("Private tab", false) { openNewTab(true, null) }
+        val ppLp = LinearLayout.LayoutParams(dp(170), dp(44))
+        ppLp.setMargins(0, dp(22), 0, 0)
+        homeColumn.addView(privPill, ppLp)
 
         homeRoot = FrameLayout(this)
         homeRoot.isClickable = true
