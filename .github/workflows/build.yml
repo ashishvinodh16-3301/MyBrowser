@@ -15,7 +15,7 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          gradle assembleDebug --console=plain 2>&1 | tee build.log
+          gradle assembleRelease --console=plain 2>&1 | tee build.log
       - name: Show errors
         if: failure()
         run: |
@@ -23,4 +23,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/release/*.apk

@@ -1,6 +1,15 @@
 package com.example.mybrowser
 
 import android.app.DownloadManager
+import android.content.ContentValues
+import android.content.pm.ActivityInfo
+import android.provider.MediaStore
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.fragment.app.FragmentActivity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -29,7 +38,6 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
@@ -53,7 +61,15 @@ class Tab(val session: GeckoSession, val isPrivate: Boolean) {
     var needsSwitch = false
 }
 
-class MainActivity : ComponentActivity() {
+class Dl(val name: String, val total: Long) {
+    @Volatile var read = 0L
+    @Volatile var state = 0 // 0 running, 1 paused, 2 done, 3 failed, 4 cancelled
+    var uri: Uri? = null
+    var stream: java.io.InputStream? = null
+    var onUpdate: (() -> Unit)? = null
+}
+
+class MainActivity : FragmentActivity() {
     companion object { private var runtime: GeckoRuntime? = null }
 
     // ---- Easy things to change ----
@@ -83,6 +99,14 @@ class MainActivity : ComponentActivity() {
     private var webTheme = true
     private var textSize = 1
     private var homeVisible = true
+    private var adsOn = true
+    private var lockPrivate = false
+    private var unlocked = false
+    private var authShowing = false
+    private var inFull = false
+    private var downloadsOpen = false
+    private val dls = mutableListOf<Dl>()
+    private lateinit var lockOverlay: FrameLayout
 
     private lateinit var root: LinearLayout
     private lateinit var bar: LinearLayout
@@ -254,7 +278,8 @@ class MainActivity : ComponentActivity() {
             } else {
                 ContentBlocking.AntiTracking.DEFAULT
             }
-            s.contentBlocking.setAntiTracking(level)
+            val ads = ContentBlocking.AntiTracking.AD or ContentBlocking.AntiTracking.ANALYTIC or ContentBlocking.AntiTracking.SOCIAL
+            s.contentBlocking.setAntiTracking(if (adsOn) (level or ads) else level)
         }
     }
 
@@ -364,6 +389,7 @@ class MainActivity : ComponentActivity() {
         updateProgress(cur)
         updateHint()
         swipe.isRefreshing = false
+        updateLock()
     }
 
     private fun showHome(show: Boolean) {
@@ -384,9 +410,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun switchTo(t: Tab) {
+        if (inFull) {
+            safely { cur.session.exitFullScreen() }
+            setFullscreen(false)
+        }
+        if (this::cur.isInitialized && cur !== t) safely { cur.session.setActive(false) }
         cur = t
         web.releaseSession()
         web.setSession(t.session)
+        safely { t.session.setActive(true) }
         refreshChrome()
     }
 
@@ -499,6 +531,10 @@ class MainActivity : ComponentActivity() {
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
                 startDownload(response)
+            }
+
+            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                if (t === cur) setFullscreen(fullScreen)
             }
         }
     }
@@ -664,39 +700,129 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---- Downloads ----
+    private fun hdr(r: WebResponse, key: String): String? {
+        return r.headers.entries.firstOrNull { it.key.equals(key, true) }?.value
+    }
+
     private fun startDownload(response: WebResponse) {
-        val link = response.uri
-        try {
-            response.body?.close()
-        } catch (e: Exception) {
-            // ignore
-        }
-        if (!link.startsWith("http")) {
+        val stream = response.body
+        if (stream == null) {
             toast("This file can't be downloaded")
             return
         }
-        try {
-            val name = URLUtil.guessFileName(link, null, null)
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val req = DownloadManager.Request(Uri.parse(link))
-            req.setTitle(name)
-            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-            val id = dm.enqueue(req)
-            addToList("downloads", id.toString() + "|" + name, 100)
-            toast("Downloading $name")
-        } catch (e: Exception) {
-            toast("Download could not start")
-        }
+        val type = hdr(response, "Content-Type")
+        val disp = hdr(response, "Content-Disposition")
+        val len = hdr(response, "Content-Length")?.trim()?.toLongOrNull() ?: -1L
+        val name = URLUtil.guessFileName(response.uri, disp, type)
+        val mime = type?.substringBefore(";")?.trim() ?: "application/octet-stream"
+        val d = Dl(name, len)
+        d.stream = stream
+        dls.add(0, d)
+        toast("Downloading $name")
+        Thread {
+            var item: Uri? = null
+            var out: java.io.OutputStream? = null
+            try {
+                val cv = ContentValues()
+                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                cv.put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                cv.put(MediaStore.MediaColumns.IS_PENDING, 1)
+                val target = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                    ?: throw java.io.IOException("no file")
+                item = target
+                val os = contentResolver.openOutputStream(target)
+                    ?: throw java.io.IOException("cannot write")
+                out = os
+                val buf = ByteArray(32768)
+                var last = 0L
+                while (true) {
+                    while (d.state == 1) Thread.sleep(200)
+                    if (d.state == 4) break
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    os.write(buf, 0, n)
+                    d.read += n
+                    val now = System.currentTimeMillis()
+                    if (now - last > 300) {
+                        last = now
+                        runOnUiThread { tickDownload(d) }
+                    }
+                }
+                os.close()
+                if (d.state == 4) {
+                    contentResolver.delete(target, null, null)
+                } else {
+                    val done = ContentValues()
+                    done.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    contentResolver.update(target, done, null, null)
+                    d.uri = target
+                    d.state = 2
+                }
+            } catch (e: Exception) {
+                if (d.state != 4) d.state = 3
+                try {
+                    out?.close()
+                } catch (x: Exception) {
+                    // ignore
+                }
+                try {
+                    val it2 = item
+                    if (it2 != null) contentResolver.delete(it2, null, null)
+                } catch (x: Exception) {
+                    // ignore
+                }
+            }
+            try {
+                stream.close()
+            } catch (x: Exception) {
+                // ignore
+            }
+            runOnUiThread {
+                if (d.state == 2) {
+                    dls.remove(d)
+                    addToList("downloads", d.uri.toString() + "|" + name, 100)
+                    toast("Downloaded $name")
+                } else if (d.state == 4) {
+                    dls.remove(d)
+                } else {
+                    toast("Download failed: $name")
+                }
+                dlChanged()
+            }
+        }.start()
     }
 
-    private fun openDownloaded(id: Long) {
+    private fun tickDownload(d: Dl) {
+        if (downloadsOpen) d.onUpdate?.invoke()
+    }
+
+    private fun dlChanged() {
+        if (downloadsOpen) openDownloads(false)
+    }
+
+    private fun toggleDl(d: Dl) {
+        if (d.state == 0) {
+            d.state = 1
+        } else if (d.state == 1) {
+            d.state = 0
+        }
+        openDownloads(false)
+    }
+
+    private fun cancelDl(d: Dl) {
+        if (d.state == 0 || d.state == 1) {
+            d.state = 4
+            safely { d.stream?.close() }
+        }
+        dls.remove(d)
+        openDownloads(false)
+    }
+
+    private fun openDownloaded(uri: Uri) {
         try {
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val uri = dm.getUriForDownloadedFile(id)
-            val mime = dm.getMimeTypeForDownloadedFile(id)
             val i = Intent(Intent.ACTION_VIEW)
-            i.setDataAndType(uri, mime)
+            i.setDataAndType(uri, contentResolver.getType(uri))
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             startActivity(i)
         } catch (e: Exception) {
@@ -704,8 +830,187 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun renderDl(d: Dl, pb: ProgressBar, status: TextView) {
+        if (d.total > 0) {
+            pb.isIndeterminate = false
+            pb.progress = (d.read * 1000 / d.total).toInt().coerceAtMost(1000)
+        } else {
+            pb.isIndeterminate = d.state == 0
+        }
+        val got = android.text.format.Formatter.formatShortFileSize(this, d.read)
+        val more = if (d.total > 0) {
+            " of " + android.text.format.Formatter.formatShortFileSize(this, d.total) +
+                " (" + (d.read * 100 / d.total).coerceAtMost(100L) + "%)"
+        } else {
+            ""
+        }
+        status.text = when (d.state) {
+            1 -> "Paused  ·  " + got + more
+            3 -> "Failed"
+            else -> got + more
+        }
+    }
+
+    private fun downloadRow(d: Dl): LinearLayout {
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.setPadding(dp(16), dp(10), dp(4), dp(12))
+        card.background = rounded(cField(), dp(16))
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        val title = TextView(this)
+        title.text = d.name
+        title.textSize = 15f
+        title.typeface = Typeface.DEFAULT_BOLD
+        title.setSingleLine()
+        title.ellipsize = TextUtils.TruncateAt.END
+        title.setTextColor(cText())
+        top.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        if (d.state == 0 || d.state == 1) {
+            val pp = makeIcon(if (d.state == 1) R.drawable.ic_play else R.drawable.ic_pause, "Pause or resume")
+            pp.setColorFilter(cText())
+            pp.setOnClickListener { toggleDl(d) }
+            top.addView(pp, LinearLayout.LayoutParams(dp(40), dp(40)))
+        }
+        val x = makeIcon(R.drawable.ic_close, "Cancel")
+        x.setColorFilter(cHint())
+        x.setOnClickListener { cancelDl(d) }
+        top.addView(x, LinearLayout.LayoutParams(dp(40), dp(40)))
+        card.addView(top)
+
+        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        pb.max = 1000
+        pb.progressTintList = ColorStateList.valueOf(accent)
+        val pbLp = LinearLayout.LayoutParams(-1, dp(6))
+        pbLp.setMargins(0, dp(4), dp(12), dp(6))
+        card.addView(pb, pbLp)
+
+        val status = TextView(this)
+        status.textSize = 12f
+        status.setTextColor(cHint())
+        card.addView(status)
+
+        d.onUpdate = { renderDl(d, pb, status) }
+        renderDl(d, pb, status)
+
+        val lp = LinearLayout.LayoutParams(-1, -2)
+        lp.setMargins(0, dp(4), 0, dp(4))
+        card.layoutParams = lp
+        return card
+    }
+
+    // ---- Fullscreen video ----
+    private fun setFullscreen(on: Boolean) {
+        inFull = on
+        val c = WindowInsetsControllerCompat(window, window.decorView)
+        if (on) {
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            c.hide(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            bar.visibility = View.GONE
+            findBar.visibility = View.GONE
+            progressBar.visibility = View.GONE
+            swipe.isEnabled = false
+        } else {
+            c.show(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            applyHomeState(false)
+            updateProgress(cur)
+            swipe.isEnabled = !cur.homeShown
+        }
+    }
+
+    // ---- Private tab lock ----
+    private fun authFlags(): Int {
+        val bm = BiometricManager.from(this)
+        val combo = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        if (bm.canAuthenticate(combo) == BiometricManager.BIOMETRIC_SUCCESS) return combo
+        val weak = BiometricManager.Authenticators.BIOMETRIC_WEAK
+        if (bm.canAuthenticate(weak) == BiometricManager.BIOMETRIC_SUCCESS) return weak
+        return 0
+    }
+
+    private fun askUnlock() {
+        if (authShowing) return
+        val flags = authFlags()
+        if (flags == 0) {
+            toast("Set up a fingerprint or screen lock in phone settings")
+            return
+        }
+        authShowing = true
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                authShowing = false
+                unlocked = true
+                updateLock()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                authShowing = false
+            }
+        }
+        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), callback)
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock private tabs")
+            .setAllowedAuthenticators(flags)
+        if ((flags and BiometricManager.Authenticators.DEVICE_CREDENTIAL) == 0) {
+            info.setNegativeButtonText("Cancel")
+        }
+        prompt.authenticate(info.build())
+    }
+
+    private fun updateLock() {
+        val locked = lockPrivate && cur.isPrivate && !unlocked
+        if (locked) {
+            lockOverlay.visibility = View.VISIBLE
+            bar.visibility = View.GONE
+            findBar.visibility = View.GONE
+            if (sheetRoot.visibility == View.VISIBLE) {
+                sheetRoot.visibility = View.GONE
+                sheetRoot.removeAllViews()
+            }
+            askUnlock()
+        } else if (lockOverlay.visibility == View.VISIBLE) {
+            lockOverlay.visibility = View.GONE
+            applyHomeState(false)
+        }
+    }
+
+    private fun leavePrivate() {
+        val normal = tabs.firstOrNull { !it.isPrivate }
+        if (normal != null) switchTo(normal) else openNewTab(false, null)
+    }
+
+    // ---- Links from other apps ----
+    private fun handleIntent(i: Intent?) {
+        val data = i?.data ?: return
+        val sch = data.scheme ?: return
+        if (sch == "http" || sch == "https") {
+            openNewTab(false, data.toString())
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (this::cur.isInitialized) updateLock()
+    }
+
+    override fun onStop() {
+        unlocked = false
+        super.onStop()
+    }
+
     // ---- Pop-up sheet ----
     private fun openSheet(title: String, animate: Boolean, build: (LinearLayout) -> Unit) {
+        downloadsOpen = false
         sheetRoot.removeAllViews()
 
         val card = LinearLayout(this)
@@ -764,6 +1069,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun closeSheet() {
+        downloadsOpen = false
         sheetRoot.animate().alpha(0f).setDuration(160).withEndAction {
             sheetRoot.visibility = View.GONE
             sheetRoot.removeAllViews()
@@ -1059,34 +1365,18 @@ class MainActivity : ComponentActivity() {
                     toast("Can't open Downloads")
                 }
             })
-            val items = loadList("downloads")
-            if (items.isEmpty()) body.addView(emptyNote("No downloads yet"))
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            for (entry in items) {
-                val id = entry.substringBefore("|").toLongOrNull() ?: continue
+            val saved = loadList("downloads")
+            if (dls.isEmpty() && saved.isEmpty()) body.addView(emptyNote("No downloads yet"))
+            for (d in dls) {
+                body.addView(downloadRow(d))
+            }
+            for (entry in saved) {
+                val u = entry.substringBefore("|")
                 val name = entry.substringAfter("|")
-                var status = "Unknown"
-                var done = false
-                val c = dm.query(DownloadManager.Query().setFilterById(id))
-                if (c != null) {
-                    if (c.moveToFirst()) {
-                        val st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                        if (st == DownloadManager.STATUS_SUCCESSFUL) {
-                            status = "Done. Tap to open"
-                            done = true
-                        } else if (st == DownloadManager.STATUS_FAILED) {
-                            status = "Failed"
-                        } else {
-                            status = "Downloading..."
-                        }
-                    }
-                    c.close()
-                }
+                if (!u.startsWith("content:")) continue
                 body.addView(
-                    listRow(name, status, false, R.drawable.ic_trash,
-                        {
-                            if (done) openDownloaded(id) else toast(status)
-                        },
+                    listRow(name, "Done. Tap to open", false, R.drawable.ic_trash,
+                        { openDownloaded(Uri.parse(u)) },
                         {
                             val l = loadList("downloads")
                             l.remove(entry)
@@ -1096,6 +1386,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        downloadsOpen = true
     }
 
     private fun openSettings(animate: Boolean) {
@@ -1150,6 +1441,27 @@ class MainActivity : ComponentActivity() {
                     applyEngineSettings()
                 }
             )
+            body.addView(
+                toggleRow("Ad blocker", "Blocks known ad, analytics and social trackers. Pages load faster.", adsOn) { v ->
+                    adsOn = v
+                    prefs.edit().putBoolean("ads", v).apply()
+                    applyEngineSettings()
+                    if (!cur.homeShown) cur.session.reload()
+                }
+            )
+            body.addView(
+                toggleRow("Lock private tabs", "Ask for fingerprint or screen lock to open them", lockPrivate) { v ->
+                    if (v && authFlags() == 0) {
+                        toast("Set up a fingerprint or screen lock in phone settings first")
+                        openSettings(false)
+                    } else {
+                        lockPrivate = v
+                        unlocked = true
+                        prefs.edit().putBoolean("lockPrivate", v).apply()
+                        updateLock()
+                    }
+                }
+            )
             body.addView(sectionLabel("Tracker blocking"))
             body.addView(
                 segmented(listOf("Off", "Standard", "Strict"), null, track) { pick ->
@@ -1193,7 +1505,11 @@ class MainActivity : ComponentActivity() {
     // ---- Back button ----
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (sheetRoot.visibility == View.VISIBLE) {
+        if (inFull) {
+            safely { cur.session.exitFullScreen() }
+        } else if (lockOverlay.visibility == View.VISIBLE) {
+            moveTaskToBack(true)
+        } else if (sheetRoot.visibility == View.VISIBLE) {
             closeSheet()
         } else if (findBar.visibility == View.VISIBLE) {
             closeFind()
@@ -1217,6 +1533,8 @@ class MainActivity : ComponentActivity() {
         gpcOn = prefs.getBoolean("gpc", false)
         webTheme = prefs.getBoolean("webTheme", true)
         textSize = prefs.getInt("textSize", 1)
+        adsOn = prefs.getBoolean("ads", true)
+        lockPrivate = prefs.getBoolean("lockPrivate", false)
         if (engine < 0 || engine >= engineNames.size) engine = 0
         if (track < 0 || track > 2) track = 1
         if (textSize < 0 || textSize > 2) textSize = 1
@@ -1338,6 +1656,32 @@ class MainActivity : ComponentActivity() {
         content.addView(homeRoot, FrameLayout.LayoutParams(-1, -1))
         content.addView(sheetRoot, FrameLayout.LayoutParams(-1, -1))
 
+        lockOverlay = FrameLayout(this)
+        lockOverlay.setBackgroundColor(Color.parseColor("#140C26"))
+        lockOverlay.isClickable = true
+        lockOverlay.visibility = View.GONE
+        val lockCol = LinearLayout(this)
+        lockCol.orientation = LinearLayout.VERTICAL
+        lockCol.gravity = Gravity.CENTER
+        val lockIcon = ImageView(this)
+        lockIcon.setImageResource(R.drawable.ic_lock)
+        lockIcon.setColorFilter(Color.WHITE)
+        lockCol.addView(lockIcon, LinearLayout.LayoutParams(dp(56), dp(56)))
+        val lockText = TextView(this)
+        lockText.text = "Private tab locked"
+        lockText.textSize = 20f
+        lockText.typeface = Typeface.DEFAULT_BOLD
+        lockText.setTextColor(Color.WHITE)
+        lockText.gravity = Gravity.CENTER
+        lockText.setPadding(0, dp(16), 0, dp(20))
+        lockCol.addView(lockText)
+        lockCol.addView(pillButton("Unlock", true) { askUnlock() }, LinearLayout.LayoutParams(dp(190), dp(48)))
+        val leaveLp = LinearLayout.LayoutParams(dp(190), dp(48))
+        leaveLp.setMargins(0, dp(12), 0, 0)
+        lockCol.addView(pillButton("Go to normal tab", false) { leavePrivate() }, leaveLp)
+        lockOverlay.addView(lockCol, FrameLayout.LayoutParams(-1, -1))
+        content.addView(lockOverlay, FrameLayout.LayoutParams(-1, -1))
+
         root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.fitsSystemWindows = true
@@ -1374,6 +1718,7 @@ class MainActivity : ComponentActivity() {
         }
         onGo(urlBar)
         onGo(homeSearch)
+        handleIntent(intent)
     }
 
     override fun onDestroy() {
