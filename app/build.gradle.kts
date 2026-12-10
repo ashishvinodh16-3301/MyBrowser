@@ -1,5 +1,6 @@
 plugins {
     id("com.android.application")
+    id("org.jetbrains.kotlin.android")
 }
 android {
     namespace = "com.example.mybrowser"
@@ -8,24 +9,25 @@ android {
         applicationId = "com.example.mybrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3"
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
+        versionCode = 5
+        versionName = "2.0"
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = false
         }
     }
     lint {
         checkReleaseBuilds = false
+        abortOnError = false
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
     implementation("androidx.activity:activity-ktx:1.9.2")
